@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio Visualizer</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: white;
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+        }
+
+        #mainCanvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="mainCanvas"></canvas>
+
+    <script>
+        // Configuration
+        const CONFIG = {
+            colors: ['#FF0000', '#FFFF00', '#0000FF', '#00FF00'], // Red, Yellow, Blue, Green
+            clipWidth: 80,
+            clipHeight: 100,
+            clipGap: 20,
+            clipStartY: 50,
+            controlBarHeight: 150,
+            knobRadius: 40,
+            knobGap: 100,
+            playButtonRadius: 35,
+            silenceThreshold: 0.01,
+            silenceDuration: 1000, // 1 second
+            dotSpacing: 8,
+            minDotSize: 1,
+            maxDotSize: 6
+        };
+
+        // Global state
+        const state = {
+            audioContext: null,
+            microphone: null,
+            analyser: null,
+            recorder: null,
+            isRecording: false,
+            clips: [],
+            selectedClips: new Set(),
+            isPlaying: false,
+            filters: {
+                low: { value: 0.5, node: null },
+                mid: { value: 0.5, node: null },
+                high: { value: 0.5, node: null }
+            },
+            activeKnob: null,
+            lastSoundTime: Date.now(),
+            recordingChunks: [],
+            recordingStartTime: 0,
+            currentPlaybackSource: null,
+            playbackAnalyser: null
+        };
+
+        // Canvas setup
+        const canvas = document.getElementById('mainCanvas');
+        const ctx = canvas.getContext('2d');
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // Halftone rendering utilities
+        function drawHalftoneDot(x, y, size, color) {
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(x, y, size, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        function drawHalftoneRect(x, y, width, height, intensity, color) {
+            const spacing = CONFIG.dotSpacing;
+            for (let dy = 0; dy < height; dy += spacing) {
+                for (let dx = 0; dx < width; dx += spacing) {
+                    const dotSize = CONFIG.minDotSize + (CONFIG.maxDotSize - CONFIG.minDotSize) * intensity;
+                    drawHalftoneDot(x + dx, y + dy, dotSize, color);
+                }
+            }
+        }
+
+        function drawHalftoneCircle(cx, cy, radius, intensity, color) {
+            const spacing = CONFIG.dotSpacing;
+            for (let y = -radius; y <= radius; y += spacing) {
+                for (let x = -radius; x <= radius; x += spacing) {
+                    const distance = Math.sqrt(x * x + y * y);
+                    if (distance <= radius) {
+                        const dotSize = CONFIG.minDotSize + (CONFIG.maxDotSize - CONFIG.minDotSize) * intensity;
+                        drawHalftoneDot(cx + x, cy + y, dotSize, color);
+                    }
+                }
+            }
+        }
+
+        function drawHalftoneWaveform(x, y, width, height, dataArray, color) {
+            const spacing = CONFIG.dotSpacing;
+            const numPoints = Math.floor(width / spacing);
+
+            for (let i = 0; i < numPoints; i++) {
+                const dataIndex = Math.floor((i / numPoints) * dataArray.length);
+                const value = dataArray[dataIndex] / 255.0;
+
+                const waveHeight = value * height;
+                const centerY = y + height / 2;
+
+                const numDotsVertical = Math.floor(waveHeight / spacing);
+                for (let j = 0; j < numDotsVertical; j++) {
+                    const dotY = centerY - (j * spacing) + (numDotsVertical * spacing / 2);
+                    const intensity = 0.5 + value * 0.5;
+                    const dotSize = CONFIG.minDotSize + (CONFIG.maxDotSize - CONFIG.minDotSize) * intensity;
+                    drawHalftoneDot(x + i * spacing, dotY, dotSize, color);
+                }
+            }
+        }
+
+        // Audio initialization
+        async function initAudio() {
+            try {
+                state.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
+                    }
+                });
+
+                state.microphone = state.audioContext.createMediaStreamSource(stream);
+                state.analyser = state.audioContext.createAnalyser();
+                state.analyser.fftSize = 2048;
+                state.analyser.smoothingTimeConstant = 0.8;
+
+                state.microphone.connect(state.analyser);
+
+                // Setup recorder
+                state.recorder = new MediaRecorder(stream);
+                state.recorder.ondataavailable = (e) => {
+                    if (e.data.size > 0) {
+                        state.recordingChunks.push(e.data);
+                    }
+                };
+
+                state.recorder.onstop = () => {
+                    if (state.recordingChunks.length > 0) {
+                        const blob = new Blob(state.recordingChunks, { type: 'audio/webm' });
+                        const colorIndex = state.clips.length % CONFIG.colors.length;
+                        state.clips.push({
+                            blob: blob,
+                            color: CONFIG.colors[colorIndex],
+                            selected: false,
+                            id: Date.now()
+                        });
+                        state.recordingChunks = [];
+                    }
+                };
+
+                startRecording();
+                animate();
+
+            } catch (error) {
+                console.error('Error initializing audio:', error);
+            }
+        }
+
+        function startRecording() {
+            if (!state.isRecording) {
+                state.recordingChunks = [];
+                state.recorder.start();
+                state.isRecording = true;
+                state.recordingStartTime = Date.now();
+            }
+        }
+
+        function stopRecording() {
+            if (state.isRecording) {
+                state.recorder.stop();
+                state.isRecording = false;
+            }
+        }
+
+        // Silence detection
+        function detectSilence(dataArray) {
+            const sum = dataArray.reduce((a, b) => a + b, 0);
+            const average = sum / dataArray.length / 255.0;
+
+            if (average > CONFIG.silenceThreshold) {
+                state.lastSoundTime = Date.now();
+                if (!state.isRecording) {
+                    startRecording();
+                }
+            } else {
+                const silenceDuration = Date.now() - state.lastSoundTime;
+                if (silenceDuration > CONFIG.silenceDuration && state.isRecording) {
+                    const recordingDuration = Date.now() - state.recordingStartTime;
+                    if (recordingDuration > 500) { // Only save if recording is longer than 500ms
+                        stopRecording();
+                        setTimeout(() => startRecording(), 100);
+                    }
+                }
+            }
+        }
+
+        // Play selected clips
+        async function playSelectedClips() {
+            if (state.isPlaying || state.selectedClips.size === 0) return;
+
+            state.isPlaying = true;
+
+            // Create a destination for mixing
+            const destination = state.audioContext.createGain();
+
+            // Setup filters
+            const lowShelf = state.audioContext.createBiquadFilter();
+            lowShelf.type = 'lowshelf';
+            lowShelf.frequency.value = 200;
+            lowShelf.gain.value = (state.filters.low.value - 0.5) * 24; // -12dB to +12dB
+
+            const midPeak = state.audioContext.createBiquadFilter();
+            midPeak.type = 'peaking';
+            midPeak.frequency.value = 1000;
+            midPeak.Q.value = 1;
+            midPeak.gain.value = (state.filters.mid.value - 0.5) * 24;
+
+            const highShelf = state.audioContext.createBiquadFilter();
+            highShelf.type = 'highshelf';
+            highShelf.frequency.value = 3000;
+            highShelf.gain.value = (state.filters.high.value - 0.5) * 24;
+
+            // Create analyser for playback visualization
+            state.playbackAnalyser = state.audioContext.createAnalyser();
+            state.playbackAnalyser.fftSize = 2048;
+
+            // Chain filters
+            destination.connect(lowShelf);
+            lowShelf.connect(midPeak);
+            midPeak.connect(highShelf);
+            highShelf.connect(state.playbackAnalyser);
+            state.playbackAnalyser.connect(state.audioContext.destination);
+
+            const sources = [];
+            let maxDuration = 0;
+
+            // Play all selected clips
+            for (const clipId of state.selectedClips) {
+                const clip = state.clips.find(c => c.id === clipId);
+                if (!clip) continue;
+
+                try {
+                    const arrayBuffer = await clip.blob.arrayBuffer();
+                    const audioBuffer = await state.audioContext.decodeAudioData(arrayBuffer);
+
+                    const source = state.audioContext.createBufferSource();
+                    source.buffer = audioBuffer;
+                    source.connect(destination);
+                    source.start();
+
+                    sources.push(source);
+                    maxDuration = Math.max(maxDuration, audioBuffer.duration);
+                } catch (error) {
+                    console.error('Error playing clip:', error);
+                }
+            }
+
+            // Stop playing after the longest clip finishes
+            setTimeout(() => {
+                sources.forEach(source => {
+                    try {
+                        source.stop();
+                    } catch (e) {}
+                });
+                state.isPlaying = false;
+                state.playbackAnalyser = null;
+            }, maxDuration * 1000);
+        }
+
+        // UI Layout calculations
+        function getClipRect(index) {
+            return {
+                x: CONFIG.clipGap,
+                y: CONFIG.clipStartY + index * (CONFIG.clipHeight + CONFIG.clipGap),
+                width: CONFIG.clipWidth,
+                height: CONFIG.clipHeight
+            };
+        }
+
+        function getKnobPosition(index) {
+            const totalWidth = canvas.width;
+            const controlY = canvas.height - CONFIG.controlBarHeight / 2;
+            const startX = totalWidth / 2 - (CONFIG.knobRadius * 2 + CONFIG.knobGap) * 1.5;
+
+            return {
+                x: startX + index * (CONFIG.knobRadius * 2 + CONFIG.knobGap) + CONFIG.knobRadius,
+                y: controlY
+            };
+        }
+
+        function getPlayButtonPosition() {
+            const totalWidth = canvas.width;
+            const controlY = canvas.height - CONFIG.controlBarHeight / 2;
+            return {
+                x: totalWidth - 150,
+                y: controlY
+            };
+        }
+
+        // Rendering
+        function render() {
+            ctx.fillStyle = 'white';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Draw clips
+            state.clips.forEach((clip, index) => {
+                const rect = getClipRect(index);
+                const intensity = 0.7;
+                drawHalftoneRect(rect.x, rect.y, rect.width, rect.height, intensity, clip.color);
+
+                // Draw selection border
+                if (state.selectedClips.has(clip.id)) {
+                    ctx.strokeStyle = clip.color;
+                    ctx.lineWidth = 4;
+                    ctx.strokeRect(rect.x - 5, rect.y - 5, rect.width + 10, rect.height + 10);
+                }
+            });
+
+            // Draw waveform
+            const waveformX = CONFIG.clipWidth + CONFIG.clipGap * 3;
+            const waveformY = 50;
+            const waveformWidth = canvas.width - waveformX - 50;
+            const waveformHeight = canvas.height - CONFIG.controlBarHeight - 100;
+
+            let dataArray;
+            let analyserToUse;
+
+            if (state.isPlaying && state.playbackAnalyser) {
+                analyserToUse = state.playbackAnalyser;
+            } else if (state.analyser) {
+                analyserToUse = state.analyser;
+            }
+
+            if (analyserToUse) {
+                dataArray = new Uint8Array(analyserToUse.frequencyBinCount);
+                analyserToUse.getByteTimeDomainData(dataArray);
+
+                detectSilence(dataArray);
+
+                const waveColor = state.isPlaying ? '#FF0000' : '#0000FF';
+                drawHalftoneWaveform(waveformX, waveformY, waveformWidth, waveformHeight, dataArray, waveColor);
+            }
+
+            // Draw knobs
+            const knobLabels = ['low', 'mid', 'high'];
+            const knobColors = ['#FF0000', '#00FF00', '#0000FF'];
+
+            knobLabels.forEach((label, index) => {
+                const pos = getKnobPosition(index);
+                const value = state.filters[label].value;
+
+                // Draw knob base
+                drawHalftoneCircle(pos.x, pos.y, CONFIG.knobRadius, 0.5, knobColors[index]);
+
+                // Draw knob indicator
+                const angle = -Math.PI * 0.75 + value * Math.PI * 1.5;
+                const indicatorX = pos.x + Math.cos(angle) * CONFIG.knobRadius * 0.7;
+                const indicatorY = pos.y + Math.sin(angle) * CONFIG.knobRadius * 0.7;
+                drawHalftoneCircle(indicatorX, indicatorY, 8, 0.9, '#000000');
+            });
+
+            // Draw play button
+            const playPos = getPlayButtonPosition();
+            const playColor = state.isPlaying ? '#00FF00' : '#FFFF00';
+            drawHalftoneCircle(playPos.x, playPos.y, CONFIG.playButtonRadius, 0.7, playColor);
+
+            // Draw play triangle
+            if (!state.isPlaying) {
+                const triangleSize = 15;
+                for (let y = -triangleSize; y <= triangleSize; y += CONFIG.dotSpacing) {
+                    const width = (triangleSize - Math.abs(y)) * 0.8;
+                    for (let x = -width; x <= width; x += CONFIG.dotSpacing) {
+                        drawHalftoneDot(playPos.x + x + 5, playPos.y + y, 4, '#000000');
+                    }
+                }
+            } else {
+                // Draw pause bars
+                for (let y = -15; y <= 15; y += CONFIG.dotSpacing) {
+                    for (let x = -12; x <= -4; x += CONFIG.dotSpacing) {
+                        drawHalftoneDot(playPos.x + x, playPos.y + y, 4, '#000000');
+                    }
+                    for (let x = 4; x <= 12; x += CONFIG.dotSpacing) {
+                        drawHalftoneDot(playPos.x + x, playPos.y + y, 4, '#000000');
+                    }
+                }
+            }
+        }
+
+        // Animation loop
+        function animate() {
+            render();
+            requestAnimationFrame(animate);
+        }
+
+        // Mouse interaction
+        let mouseDown = false;
+        let dragStartY = 0;
+        let dragStartValue = 0;
+
+        canvas.addEventListener('mousedown', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+
+            mouseDown = true;
+
+            // Check clip clicks
+            state.clips.forEach((clip) => {
+                const clipRect = getClipRect(state.clips.indexOf(clip));
+                if (x >= clipRect.x && x <= clipRect.x + clipRect.width &&
+                    y >= clipRect.y && y <= clipRect.y + clipRect.height) {
+                    if (state.selectedClips.has(clip.id)) {
+                        state.selectedClips.delete(clip.id);
+                    } else {
+                        state.selectedClips.add(clip.id);
+                    }
+                }
+            });
+
+            // Check knob clicks
+            ['low', 'mid', 'high'].forEach((label, index) => {
+                const pos = getKnobPosition(index);
+                const distance = Math.sqrt((x - pos.x) ** 2 + (y - pos.y) ** 2);
+                if (distance <= CONFIG.knobRadius) {
+                    state.activeKnob = label;
+                    dragStartY = y;
+                    dragStartValue = state.filters[label].value;
+                }
+            });
+
+            // Check play button click
+            const playPos = getPlayButtonPosition();
+            const playDistance = Math.sqrt((x - playPos.x) ** 2 + (y - playPos.y) ** 2);
+            if (playDistance <= CONFIG.playButtonRadius) {
+                if (!state.isPlaying) {
+                    playSelectedClips();
+                }
+            }
+        });
+
+        canvas.addEventListener('mousemove', (e) => {
+            if (!mouseDown || !state.activeKnob) return;
+
+            const rect = canvas.getBoundingClientRect();
+            const y = e.clientY - rect.top;
+
+            const delta = (dragStartY - y) / 200;
+            let newValue = dragStartValue + delta;
+            newValue = Math.max(0, Math.min(1, newValue));
+
+            state.filters[state.activeKnob].value = newValue;
+        });
+
+        canvas.addEventListener('mouseup', () => {
+            mouseDown = false;
+            state.activeKnob = null;
+        });
+
+        canvas.addEventListener('mouseleave', () => {
+            mouseDown = false;
+            state.activeKnob = null;
+        });
+
+        // Touch support
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            const touch = e.touches[0];
+            const mouseEvent = new MouseEvent('mousedown', {
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            });
+            canvas.dispatchEvent(mouseEvent);
+        });
+
+        canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            const touch = e.touches[0];
+            const mouseEvent = new MouseEvent('mousemove', {
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            });
+            canvas.dispatchEvent(mouseEvent);
+        });
+
+        canvas.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            const mouseEvent = new MouseEvent('mouseup', {});
+            canvas.dispatchEvent(mouseEvent);
+        });
+
+        // Start the application
+        initAudio();
+    </script>
+</body>
+</html>
